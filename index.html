@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>단순계산기</title>
+    <meta name="description" content="단순 계산기 - 포피플" />
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script crossorigin src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  </head>
+  <body class="bg-gray-50">
+    <div id="root"></div>
+
+    <script type="text/babel">
+      const { useEffect, useMemo, useState } = React;
+
+      function useHashRoute() {
+        const [hash, setHash] = useState(window.location.hash || "#/app");
+        useEffect(() => {
+          const onHash = () => setHash(window.location.hash || "#/app");
+          window.addEventListener("hashchange", onHash);
+          return () => window.removeEventListener("hashchange", onHash);
+        }, []);
+        return hash.replace(/^#/, "");
+      }
+
+      const LS_KEY = "simple-calc-raw-v1";
+      const LS_SOURCES = "simple-calc-sources-v1";
+
+      function readRaw() {
+        try {
+          const txt = localStorage.getItem(LS_KEY);
+          if (!txt) return [];
+          const data = JSON.parse(txt);
+          if (!Array.isArray(data)) return [];
+          return data;
+        } catch { return []; }
+      }
+      function writeRaw(rows) { localStorage.setItem(LS_KEY, JSON.stringify(rows || [])); }
+
+      function readSources() {
+        try {
+          const txt = localStorage.getItem(LS_SOURCES);
+          if (!txt) return [];
+          const data = JSON.parse(txt);
+          if (!Array.isArray(data)) return [];
+          return data.filter(Boolean);
+        } catch { return []; }
+      }
+      function writeSources(list) {
+        const uniq = Array.from(new Set((list || []).map((s) => String(s).trim()).filter(Boolean)));
+        localStorage.setItem(LS_SOURCES, JSON.stringify(uniq));
+      }
+
+      function toCSV(rows) {
+        const header = ["device","carrier","entryType","source","msrp","carrierSubsidy","channelSubsidy"];
+        const lines = [header.join(",")].concat(
+          rows.map((r) =>
+            [r.device ?? "", r.carrier ?? "", r.entryType ?? "", r.source ?? "", r.msrp ?? "", r.carrierSubsidy ?? "", r.channelSubsidy ?? ""]
+              .map((v) => String(v).replace(/"/g, '""'))
+              .map((v) => (/[,"\n]/.test(v) ? `"${v}"` : v))
+              .join(",")
+          )
+        );
+        return lines.join("\n");
+      }
+
+      function parseCSV(text) {
+        const rows = [];
+        const lines = text.replace(/\r\n?/g, "\n").split("\n");
+        if (!lines.length) return rows;
+        const header = splitCSVLine(lines[0]);
+        const idx = Object.fromEntries(header.map((h, i) => [h.trim(), i]));
+        for (let i = 1; i < lines.length; i++) {
+          if (!lines[i].trim()) continue;
+          const cols = splitCSVLine(lines[i]);
+          const get = (key) => cols[idx[key]] ?? "";
+          rows.push({
+            device: get("device"),
+            carrier: get("carrier"),
+            entryType: get("entryType"),
+            source: get("source"),
+            msrp: num(get("msrp")),
+            carrierSubsidy: num(get("carrierSubsidy")),
+            channelSubsidy: num(get("channelSubsidy")),
+          });
+        }
+        return rows;
+      }
+
+      function splitCSVLine(line) {
+        const out = []; let cur = ""; let inQ = false;
+        for (let i = 0; i < line.length; i++) {
+          const ch = line[i];
+          if (inQ) {
+            if (ch === '"') { if (line[i + 1] === '"') { cur += '"'; i++; } else { inQ = false; } }
+            else { cur += ch; }
+          } else {
+            if (ch === ",") { out.push(cur); cur = ""; }
+            else if (ch === '"') { inQ = true; }
+            else { cur += ch; }
+          }
+        }
+        out.push(cur); return out;
+      }
+
+      function num(v) {
+        if (v === null || v === undefined || v === "") return 0;
+        const n = Number(String(v).replace(/[^0-9.-]/g, ""));
+        return isNaN(n) ? 0 : n;
+      }
+      function formatMoney(n) { return Number(n||0).toLocaleString("ko-KR"); }
+
+      function amortizedPayment(principal, annualRatePct, months) {
+        const P = Math.max(0, Number(principal) || 0);
+        const n = Math.max(1, Math.floor(months || 0));
+        const r = (Number(annualRatePct) || 0) / 12 / 100;
+        if (r === 0) return P / n;
+        const pow = Math.pow(1 + r, n);
+        return (P * r * pow) / (pow - 1);
+      }
+
+      function AdminPage() {
+        const [rows, setRows] = useState(readRaw());
+        const [info, setInfo] = useState("");
+
+        useEffect(() => writeRaw(rows), [rows]);
+
+        const carriers = useMemo(() => Array.from(new Set(rows.map((r) => r.carrier).filter(Boolean))), [rows]);
+        const entryTypes = useMemo(() => Array.from(new Set(rows.map((r) => r.entryType).filter(Boolean))), [rows]);
+        const sourcesFromRows = useMemo(() => Array.from(new Set(rows.map((r) => r.source).filter(Boolean))), [rows]);
+
+        const [sourcesMaster, setSourcesMaster] = useState(() => {
+          const saved = readSources();
+          if (saved.length) return saved;
+          return sourcesFromRows.length ? sourcesFromRows : ["네이버","다음","구글"];
+        });
+        useEffect(() => writeSources(sourcesMaster), [sourcesMaster]);
+
+        const onFile = async (e) => {
+          const f = e.target.files?.[0]; if (!f) return;
+          const txt = await f.text();
+          const parsed = parseCSV(txt);
+          setRows(parsed);
+          setInfo(`업로드 완료: ${parsed.length}건`);
+        };
+
+        const downloadTemplate = () => {
+          const sample = [
+            { device:"아이폰 16 128GB", carrier:"LGU+", entryType:"번호이동", source:"네이버", msrp:1250000, carrierSubsidy:300000, channelSubsidy:200000 },
+            { device:"갤럭시 S24 256GB", carrier:"LGU+", entryType:"기기변경", source:"다음", msrp:1199000, carrierSubsidy:150000, channelSubsidy:250000 },
+          ];
+          const csv = toCSV(sample);
+          const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url; a.download = "raw_template.csv"; a.click();
+          URL.revokeObjectURL(url);
+        };
+
+        const exportCSV = () => {
+          const csv = toCSV(rows);
+          const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url; a.download = "raw_data.csv"; a.click();
+          URL.revokeObjectURL(url);
+        };
+
+        const addRow = () => setRows((r) => [...r, {
+          device: "", carrier: carriers[0] || "LGU+", entryType: entryTypes[0] || "번호이동",
+          source: (sourcesMaster[0] || sourcesFromRows[0] || ""), msrp: 0, carrierSubsidy: 0, channelSubsidy: 0,
+        }]);
+
+        const updateCell = (i, key, value) => {
+          setRows((r) => {
+            const next = [...r];
+            if (key === "msrp" || key === "carrierSubsidy" || key === "channelSubsidy") next[i][key] = num(value);
+            else next[i][key] = value;
+            return next;
+          });
+        };
+
+        const removeRow = (i) => setRows((r) => r.filter((_, idx) => idx !== i));
+        const clearAll = () => { if (confirm("모든 데이터를 삭제할까요?")) setRows([]); };
+
+        const onSourcesMasterChange = (e) => {
+          const tokens = e.target.value.split(",").map((s) => s.trim()).filter(Boolean);
+          setSourcesMaster(Array.from(new Set(tokens)));
+        };
+
+        return (
+          <div className="min-h-screen p-6 bg-gray-50">
+            <div className="max-w-6xl mx-auto">
+              <header className="mb-6">
+                <h1 className="text-2xl font-bold">단순계산기 Admin</h1>
+                <p className="text-sm text-gray-600">raw 파일 업로드 및 개별 수정</p>
+                <div className="mt-3 flex flex-wrap gap-2 items-center">
+                  <button className="px-3 py-2 rounded-xl bg-black text-white" onClick={downloadTemplate}>템플릿 CSV 다운로드</button>
+                  <label className="px-3 py-2 rounded-xl bg-gray-800 text-white cursor-pointer">
+                    CSV 업로드
+                    <input type="file" accept=".csv,text/csv" className="hidden" onChange={onFile} />
+                  </label>
+                  <button className="px-3 py-2 rounded-xl bg-gray-900 text-white" onClick={exportCSV}>현재 데이터 CSV로 저장</button>
+                  <button className="px-3 py-2 rounded-xl bg-white border" onClick={addRow}>행 추가</button>
+                  <button className="px-3 py-2 rounded-xl bg-white border" onClick={clearAll}>전체 삭제</button>
+                  <a href="#/app" className="px-3 py-2 rounded-xl bg-white border">사용자 계산기로 가기</a>
+                </div>
+
+                <div className="mt-4 p-3 bg-white rounded-xl border">
+                  <div className="text-sm font-semibold mb-2">인입경로 마스터 (쉼표로 구분하여 입력)</div>
+                  <input className="w-full border rounded-xl px-3 py-2"
+                         value={sourcesMaster.join(", ")}
+                         onChange={onSourcesMasterChange}
+                         placeholder="예: 네이버, 다음, 구글, 키즈폰제휴, 카페유입" />
+                  <div className="text-xs text-gray-500 mt-2">* 여기서 정의한 값들이 아래 표의 인입경로 입력 시 자동 제안됩니다. (자유 입력도 가능)</div>
+                </div>
+
+                {info && <div className="mt-3 text-green-700 text-sm">{info}</div>}
+              </header>
+
+              <div className="overflow-auto bg-white rounded-2xl shadow p-3">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-left border-b">
+                      <th className="p-2">단말기명</th>
+                      <th className="p-2">통신사</th>
+                      <th className="p-2">개통유형</th>
+                      <th className="p-2">인입경로</th>
+                      <th className="p-2">출고가</th>
+                      <th className="p-2">이통사지원금</th>
+                      <th className="p-2">유통망지원금</th>
+                      <th className="p-2">-</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((r, i) => (
+                      <tr key={i} className="border-b last:border-0">
+                        <td className="p-2">
+                          <input className="w-full border rounded-lg px-2 py-1" value={r.device}
+                                 onChange={(e) => updateCell(i, "device", e.target.value)} />
+                        </td>
+                        <td className="p-2">
+                          <select className="w-full border rounded-lg px-2 py-1" value={r.carrier}
+                                  onChange={(e) => updateCell(i, "carrier", e.target.value)}>
+                            {Array.from(new Set(["LGU+","KT","SKT", r.carrier].filter(Boolean))).map((c) => (
+                              <option key={c} value={c}>{c}</option>
+                            ))}
+                          </select>
+                        </td>
+                        <td className="p-2">
+                          <select className="w-full border rounded-lg px-2 py-1" value={r.entryType}
+                                  onChange={(e) => updateCell(i, "entryType", e.target.value)}>
+                            {Array.from(new Set(["번호이동","기기변경", r.entryType].filter(Boolean))).map((t) => (
+                              <option key={t} value={t}>{t}</option>
+                            ))}
+                          </select>
+                        </td>
+                        <td className="p-2">
+                          <input list="sources-master" className="w-full border rounded-lg px-2 py-1"
+                                 value={r.source || ""}
+                                 onChange={(e) => updateCell(i, "source", e.target.value)}
+                                 placeholder="인입경로 입력" />
+                        </td>
+                        <td className="p-2">
+                          <input type="number" className="w-full border rounded-lg px-2 py-1 text-right" value={r.msrp}
+                                 onChange={(e) => updateCell(i, "msrp", e.target.value)} />
+                        </td>
+                        <td className="p-2">
+                          <input type="number" className="w-full border rounded-lg px-2 py-1 text-right" value={r.carrierSubsidy}
+                                 onChange={(e) => updateCell(i, "carrierSubsidy", e.target.value)} />
+                        </td>
+                        <td className="p-2">
+                          <input type="number" className="w-full border rounded-lg px-2 py-1 text-right" value={r.channelSubsidy}
+                                 onChange={(e) => updateCell(i, "channelSubsidy", e.target.value)} />
+                        </td>
+                        <td className="p-2 text-right">
+                          <button className="px-2 py-1 text-red-600" onClick={() => removeRow(i)}>삭제</button>
+                        </td>
+                      </tr>
+                    ))}
+                    {rows.length === 0 && (
+                      <tr><td colSpan="8" className="p-4 text-center text-gray-500">데이터가 없습니다. 템플릿을 내려받아 업로드하세요.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+                <datalist id="sources-master">
+                  {sourcesMaster.map((s) => <option key={s} value={s} />)}
+                </datalist>
+              </div>
+
+              <footer className="mt-6 text-xs text-gray-500">
+                * 개통유형/인입경로마다 유통망지원금이 다르면, 동일 단말/통신사 조합이라도 별도 행으로 분리해 입력하세요.
+              </footer>
+            </div>
+          </div>
+        );
+      }
+
+      function AppPage() {
+        const [rows] = useState(readRaw());
+        const [carrier, setCarrier] = useState("LGU+");
+        const [entryType, setEntryType] = useState("번호이동");
+        const [source, setSource] = useState("");
+        const [device, setDevice] = useState("");
+        const [months, setMonths] = useState(24);
+        const [annualRate, setAnnualRate] = useState(5.9);
+
+        const entryTypeOptions = useMemo(() => {
+          const s = Array.from(new Set(rows.map((r) => r.entryType).filter(Boolean)));
+          return s.length ? s : ["번호이동","기기변경"];
+        }, [rows]);
+
+        const devices = useMemo(() => {
+          return rows.filter((r) =>
+            (!carrier || r.carrier === carrier) &&
+            (!entryType || r.entryType === entryType) &&
+            (!source || r.source === source)
+          ).map((r) => r.device).filter(Boolean);
+        }, [rows, carrier, entryType, source]);
+
+        const sourcesList = useMemo(() => {
+          return Array.from(new Set(
+            rows.filter((r) => (!carrier || r.carrier === carrier) && (!entryType || r.entryType === entryType))
+                .map((r) => r.source).filter(Boolean)
+          ));
+        }, [rows, carrier, entryType]);
+
+        const selected = useMemo(() => {
+          return rows.find((r) =>
+            r.carrier === carrier && r.entryType === entryType && (!source || r.source === source) && r.device === device
+          ) || null;
+        }, [rows, carrier, entryType, source, device]);
+
+        const msrp = selected?.msrp || 0;
+        const carrierSubsidy = selected?.carrierSubsidy || 0;
+        const channelSubsidy = selected?.channelSubsidy || 0;
+        const principal = Math.max(0, msrp - carrierSubsidy - channelSubsidy);
+        const monthlyInstall = amortizedPayment(principal, annualRate, months);
+        const baseFee = 85000;
+        const monthlyTotal = baseFee + monthlyInstall;
+
+        return (
+          <div className="min-h-screen bg-gray-50 p-6">
+            <div className="max-w-3xl mx-auto">
+              <header className="mb-6 flex items-center justify-between">
+                <div>
+                  <h1 className="text-2xl font-bold">단순계산기</h1>
+                  <p className="text-sm text-gray-600">링크를 가진 누구나 사용 가능</p>
+                </div>
+                <a href="#/admin" className="px-3 py-2 rounded-xl bg-white border">Admin</a>
+              </header>
+
+              <div className="bg-white rounded-2xl shadow p-4 space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm text-gray-600 mb-1">개통유형</label>
+                    <select className="w-full border rounded-xl px-3 py-2"
+                            value={entryType}
+                            onChange={(e) => { setEntryType(e.target.value); setDevice(""); }}>
+                      {entryTypeOptions.map((t) => <option key={t} value={t}>{t}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-sm text-gray-600 mb-1">통신사</label>
+                    <select className="w-full border rounded-xl px-3 py-2"
+                            value={carrier}
+                            onChange={(e) => { setCarrier(e.target.value); setDevice(""); }}>
+                      {Array.from(new Set(rows.map((r) => r.carrier))).map((c) => <option key={c} value={c}>{c}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-sm text-gray-600 mb-1">인입경로</label>
+                    <select className="w-full border rounded-xl px-3 py-2"
+                            value={source}
+                            onChange={(e) => { setSource(e.target.value); setDevice(""); }}>
+                      <option value="">전체</option>
+                      {sourcesList.map((s) => <option key={s} value={s}>{s}</option>)}
+                    </select>
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-sm text-gray-600 mb-1">단말기명</label>
+                    <select className="w-full border rounded-xl px-3 py-2" value={device} onChange={(e) => setDevice(e.target.value)}>
+                      <option value="" disabled>{devices.length ? "단말기를 선택하세요" : "선택 가능한 단말이 없습니다 (Admin에서 데이터 업로드)"}</option>
+                      {devices.map((d) => <option key={d} value={d}>{d}</option>)}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-sm text-gray-600 mb-1">출고가 (자동)</label>
+                    <input className="w-full border rounded-xl px-3 py-2 bg-gray-50" value={msrp ? formatMoney(msrp) : "-"} readOnly />
+                  </div>
+                  <div>
+                    <label className="block text-sm text-gray-600 mb-1">이통사지원금 (자동)</label>
+                    <input className="w-full border rounded-xl px-3 py-2 bg-gray-50" value={carrierSubsidy ? formatMoney(carrierSubsidy) : "-"} readOnly />
+                  </div>
+                  <div>
+                    <label className="block text-sm text-gray-600 mb-1">유통망지원금 (자동)</label>
+                    <input className="w-full border rounded-xl px-3 py-2 bg-gray-50" value={channelSubsidy ? formatMoney(channelSubsidy) : "-"} readOnly />
+                  </div>
+                  <div>
+                    <label className="block text-sm text-gray-600 mb-1">할부개월 (직접 입력)</label>
+                    <input type="number" min="1" max="48" className="w-full border rounded-xl px-3 py-2"
+                           value={months} onChange={(e) => setMonths(Number(e.target.value || 0))} />
+                  </div>
+                  <div>
+                    <label className="block text-sm text-gray-600 mb-1">연이율 (%)</label>
+                    <input type="number" step="0.1" className="w-full border rounded-xl px-3 py-2"
+                           value={annualRate} onChange={(e) => setAnnualRate(Number(e.target.value))} />
+                  </div>
+                  <div>
+                    <label className="block text-sm text-gray-600 mb-1">할부원금 (자동)</label>
+                    <input className="w-full border rounded-xl px-3 py-2 bg-gray-50" value={Math.max(0, msrp - carrierSubsidy - channelSubsidy) ? formatMoney(Math.max(0, msrp - carrierSubsidy - channelSubsidy)) : "-"} readOnly />
+                  </div>
+                </div>
+
+                <div className="border-t pt-4 grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div className="p-3 rounded-xl bg-gray-50">
+                    <div className="text-sm text-gray-500">월 할부금 (원리금균등)</div>
+                    <div className="text-2xl font-bold">{device ? formatMoney(Math.round(amortizedPayment(Math.max(0, msrp - carrierSubsidy - channelSubsidy), annualRate, months))) : "-"}원</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-gray-50">
+                    <div className="text-sm text-gray-500">기본료</div>
+                    <div className="text-2xl font-bold">{formatMoney(85000)}원</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-gray-900 text-white">
+                    <div className="text-sm opacity-80">예상 월 청구금액</div>
+                    <div className="text-2xl font-extrabold">{device ? formatMoney(Math.round(85000 + amortizedPayment(Math.max(0, msrp - carrierSubsidy - channelSubsidy), annualRate, months))) : "-"}원</div>
+                  </div>
+                </div>
+              </div>
+
+              <section className="mt-6 text-sm text-gray-600 space-y-2">
+                <p>※ 계산식: 월이자율 r = 연 5.9% / 12, 월할부금 = P × r × (1+r)^n / ((1+r)^n − 1)</p>
+                <p>※ Admin에서 동일 단말/통신사라도 <strong>개통유형/인입경로별</strong>로 유통망지원금이 다르면 각각 행을 분리해 입력하세요.</p>
+              </section>
+            </div>
+          </div>
+        );
+      }
+
+      function Page() {
+        const route = useHashRoute();
+        return route === "/admin" ? <AdminPage /> : <AppPage />;
+      }
+
+      // 간단 테스트 (옵션) - ?test=1
+      function approx(a, b, eps = 1) { return Math.abs(a - b) <= eps; }
+      function runTests() {
+        const pm = amortizedPayment(1_000_000, 5.9, 24);
+        if (!approx(pm, 44275.56, 0.6)) throw new Error("amortizedPayment failed");
+        const rows = [
+          { device: "A", carrier: "LGU+", entryType: "번호이동", source: "네이버", msrp: 100, carrierSubsidy: 10, channelSubsidy: 5 },
+          { device: "B", carrier: "KT", entryType: "기기변경", source: "구글", msrp: 200, carrierSubsidy: 20, channelSubsidy: 15 },
+        ];
+        const parsed = parseCSV(toCSV(rows));
+        if (JSON.stringify(rows) !== JSON.stringify(parsed)) throw new Error("CSV round-trip failed");
+        const flt = parsed.filter((r) => r.carrier === "LGU+" && r.entryType === "번호이동" && r.source === "네이버");
+        if (flt.length !== 1 || flt[0].device !== "A") throw new Error("Filter logic failed");
+        console.log("All tests passed ✅");
+      }
+      try {
+        const usp = new URLSearchParams(window.location.search);
+        if (usp.get("test") === "1") runTests();
+      } catch (e) { console.error("Tests failed ❌", e); }
+
+      const root = ReactDOM.createRoot(document.getElementById('root'));
+      root.render(React.createElement(Page));
+    </script>
+  </body>
+</html>
